@@ -309,6 +309,20 @@ class VeOmniEngine(FSDPEngine):
         Sets up checkpoint manager and FLOPs counter.
         """
         self._build_model_optimizer()
+        if self.model_config.hf_config.model_type == "qwen4_moe":
+            native_class = next(
+                (c for c in type(self.module).__mro__ if c.__module__.startswith("veomni.models.transformers.qwen4_exp.")),
+                None,
+            )
+            if native_class is None or self.module.config.model_type != "qwen4_moe":
+                raise RuntimeError("Qwen4 MoE requires the native VeOmni model")
+            if self.rank == 0:
+                print(
+                    f"VeOmni model ready engine={type(self).__name__} "
+                    f"model={native_class.__module__}.{native_class.__name__} "
+                    f"replay={self._router_replay_mode} forward_only={self.engine_config.forward_only}",
+                    flush=True,
+                )
 
         if self.enable_routing_replay:
             # Defense in depth: the VeOmniActorConfig check is the primary
@@ -376,6 +390,10 @@ class VeOmniEngine(FSDPEngine):
             # host, where foreach AdamW materializes a temporary as large as the local fp32
             # parameters at every step; the fused CPU kernel computes the same update in place.
             optimizer_kwargs.setdefault("fused", True)
+        if optimizer_kwargs.pop("state_offload", None) == "cpu":
+            from veomni.arguments import OptimizerConfig
+
+            optimizer_kwargs["optimizer_config"] = OptimizerConfig(state_offload="cpu")
         optimizer = build_optimizer(module, **optimizer_kwargs)
         get_optimizer_pre_hook = getattr(module, "get_optimizer_pre_hook", None)
         if get_optimizer_pre_hook is not None:
@@ -438,7 +456,13 @@ class VeOmniEngine(FSDPEngine):
         veomni_mixed_precision_config = MixedPrecisionConfig(enable=self.engine_config.mixed_precision)
 
         # Load base model with specified configuration and dtype
+        config_kwargs = {}
+        if self.model_config.hf_config.model_type == "qwen4_moe":
+            head_dtype = getattr(self.model_config.hf_config, "head_dtype", None)
+            if head_dtype is not None:
+                config_kwargs["head_dtype"] = head_dtype
         module = build_foundation_model(
+            config_kwargs=config_kwargs,
             config_path=self._get_model_config_path(),
             weights_path=self.model_config.local_path,
             torch_dtype="float32" if veomni_mixed_precision_config.enable else "bfloat16",
@@ -475,7 +499,7 @@ class VeOmniEngine(FSDPEngine):
             enable_reentrant=self.engine_config.enable_reentrant,
             enable_forward_prefetch=self.engine_config.forward_prefetch,
             broadcast_model_weights_from_rank0=self.engine_config.broadcast_model_weights_from_rank0,
-            ep_sharded_stream_load=self.engine_config.ep_sharded_stream_load,
+            extra_parallel_stream_load=self.engine_config.ep_sharded_stream_load,
             fqn_to_index_mapping=load_safetensors_index(self.model_config.local_path),
             freeze_ple_embeddings=self.engine_config.freeze_ple_embeddings,
             frozen_ple_dtype=self.engine_config.frozen_ple_dtype,
@@ -1013,6 +1037,12 @@ class VeOmniEngineWithLMHead(VeOmniEngine, FSDPEngineWithLMHead):
         ``postprocess_batch_func`` restores batch order like any other
         per-token output.
         """
+        if (
+            self.module.config.model_type == "qwen4_moe"
+            and getattr(self.model_config.hf_config, "head_dtype", None) == "float32"
+            and output.logits.dtype != torch.float32
+        ):
+            raise RuntimeError("Expected VeOmni Qwen4 FP32 logits")
         model_output = super().prepare_model_outputs(output, output_args, micro_batch, logits_processor_func)
 
         rr = self._router_replay

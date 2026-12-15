@@ -455,7 +455,10 @@ class vLLMHttpServer:
         if self._should_profile():
             # vLLM >= 0.13.0 takes the profiler config as a CLI arg and warns about the legacy
             # VLLM_TORCH_PROFILER_* environment variables it no longer reads.
-            use_cli_args = _VLLM_VERSION >= version.parse("0.13.0")
+            # Untagged source builds can report 0.1.dev even when the CLI expects ProfilerConfig.
+            use_cli_args = _VLLM_VERSION >= version.parse("0.13.0") or (
+                _VLLM_VERSION.is_devrelease and "profiler_config" in getattr(AsyncEngineArgs, "__dataclass_fields__", {})
+            )
             profiler_args = build_vllm_profiler_args(
                 self.profiler_controller.config,
                 self.profiler_controller.tool_config,
@@ -556,7 +559,14 @@ class vLLMHttpServer:
             # releases either lack the feature or under-size the routed-experts host
             # buffer and crash with an IndexError. Fail fast with an actionable message
             # instead of surfacing an opaque runtime error deep inside vLLM.
-            if _VLLM_VERSION < version.parse("0.22.0"):
+            # Source builds without release tags may report 0.1.dev. The newer
+            # auxiliary-output connector sizes its storage from the KV groups.
+            if _VLLM_VERSION < version.parse("0.22.0") and not (
+                _VLLM_VERSION.is_devrelease
+                and hasattr(AsyncEngineArgs, "enable_return_routed_experts")
+                and hasattr(AsyncEngineArgs, "__dataclass_fields__")
+                and "aux_output_config" in AsyncEngineArgs.__dataclass_fields__
+            ):
                 raise RuntimeError(
                     "rollout.enable_rollout_routing_replay=True requires vLLM >= 0.22.0 "
                     f"(installed: {vllm.__version__}). Upgrade vLLM (e.g. `pip install -U "
@@ -884,6 +894,8 @@ class vLLMHttpServer:
         routed_experts = None
         if self.config.enable_rollout_routing_replay:
             routed_experts = final_res.outputs[0].routed_experts
+            if routed_experts is None and token_ids and final_res.outputs[0].finish_reason != "abort":
+                raise RuntimeError("vLLM returned no expert IDs for a completed R3 rollout")
 
         # Determine stop reason from finish_reason
         finish_reason = final_res.outputs[0].finish_reason
@@ -1215,12 +1227,14 @@ class vLLMHttpServer:
             return
         if self._should_profile():
             await self.engine.start_profile(**kwargs)
+            print(f"[rollout-profile] replica={self.replica_rank} start acknowledged", flush=True)
 
     async def stop_profile(self):
         if self.node_rank != 0:
             return
         if self._should_profile():
             await self.engine.stop_profile()
+            print(f"[rollout-profile] replica={self.replica_rank} stop acknowledged", flush=True)
             # Relocate the engine's traces into save_path (when relocate_results is set) so the
             # training worker's single end-of-run upload of the whole save_path picks them up. The
             # rollout engine does not run the finish command itself: it shares save_path with the
@@ -1678,6 +1692,23 @@ class vLLMHttpServer:
         )
         if mtp_rollout_enabled or sparse_update:
             return 1
+        # This pinned source build reports 0.1.dev but implements parameter-aware
+        # level 2. Only use it for full-weight hybrid refresh with dummy loading.
+        if (
+            _VLLM_VERSION.is_devrelease
+            and self.rollout_mode == RolloutMode.HYBRID
+            and not self.lora_as_adapter
+            and checkpoint_backend == "naive"
+            and self.config.load_format == "dummy"
+            and self.model_config.hf_config.model_type == "qwen4_moe"
+            and self.config.expert_parallel_size == 4
+        ):
+            from vllm_ascend.worker.worker import NPUWorker
+
+            if not hasattr(NPUWorker, "_discardable_parameters"):
+                raise RuntimeError("Parameter-aware sleep required for the Qwen4 full reload")
+            print(f"[qwen4-sleep] replica={self.replica_rank} level=2 full-refresh", flush=True)
+            return 2
         if _VLLM_VERSION < version.parse("0.30.0") and is_torch_npu_available(check_device=False):
             return 1
         if self.lora_as_adapter:
