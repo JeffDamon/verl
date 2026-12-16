@@ -1374,7 +1374,9 @@ class vLLMHttpServer:
             #    clears only the local caches via clear_kv_cache().
             reset_connector = self.config.external_kv_cache_invalidation == "reset"
             clear_cache = reset_prefix_cache and reset_connector
-            if _VLLM_VERSION >= version.parse("0.32.0"):
+            if _VLLM_VERSION >= version.parse("0.32.0") or (
+                _VLLM_VERSION.is_devrelease and "mode" in inspect.signature(self.engine.pause_generation).parameters
+            ):
                 await self.engine.pause_generation(mode="abort", clear_cache=clear_cache)
             else:
                 await self.engine.pause_generation(
@@ -1727,6 +1729,24 @@ class vLLMHttpServer:
         if mtp_rollout_enabled or sparse_update:
             return 1
         if _VLLM_VERSION < version.parse("0.30.0") and is_torch_npu_available(check_device=False):
+            # A source build with parameter-aware sleep can discard the full
+            # Qwen4 base model when the hybrid actor restores it on every sync.
+            if (
+                _VLLM_VERSION.is_devrelease
+                and getattr(self.config, "allow_full_weight_sleep", False)
+                and self.rollout_mode == RolloutMode.HYBRID
+                and checkpoint_backend == "naive"
+                and vllm_engine_kwargs.get("speculative_config") is None
+                and vllm_engine_kwargs.get("speculative-config") is None
+                and self.config.load_format == "dummy"
+                and self.config.expert_parallel_size == 4
+                and self.model_config.hf_config.model_type == "qwen4_moe"
+                and not self.lora_as_adapter
+            ):
+                from vllm_ascend.worker.worker import NPUWorker
+
+                if callable(getattr(NPUWorker, "_discardable_parameters", None)):
+                    return 2
             return 1
         if self.lora_as_adapter:
             return 2 if self.model_config.lora.get("resync_base", False) else 1
